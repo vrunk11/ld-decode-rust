@@ -451,7 +451,7 @@ fn main() -> Result<()> {
             Ok(v) => Box::new(v),
             Err(e) => return Err(e.context("--tbc resample cannot clean the RF (--keep-audio-crosstalk --keep-crystal-lines --keep-chroma-leak decode it as it is)")),
         },
-        TbcMode::Read => match read_tbc_source(&inputs, source_format, request.inputfreq, args.pal, args.device, args.preset, args.stack_weight, !args.keep_audio_crosstalk, !args.keep_crystal_lines, !args.keep_chroma_leak, args.recompute_tbc, args.rf_out.as_deref()) {
+        TbcMode::Read => match read_tbc_source(&inputs, source_format, request.inputfreq, args.pal, args.device, args.preset, args.stack_weight, !args.keep_audio_crosstalk, !args.keep_crystal_lines, !args.keep_chroma_leak, args.recompute_tbc, args.rf_out.as_deref(), stack_seek(&args, request.inputfreq * 1e6)) {
             Ok(v) => Box::new(v),
             Err(e) => return Err(e),
         },
@@ -723,6 +723,7 @@ fn read_tbc_source(
     leak: bool,
     recompute_tbc: bool,
     rf_out: Option<&str>,
+    seek: Option<stack::StackSeek>,
 ) -> Result<stack::VirtualSource> {
     let fmts = inputs
         .iter()
@@ -747,6 +748,9 @@ fn read_tbc_source(
     // Line: NTSC 286 lines per 4.5 MHz, PAL 64 us.
     let linelen = if pal { fs * 64e-6 } else { fs * 286.0 / 4.5e6 };
     let live = stack::Live::new(inputs.to_vec(), stacked[0].len(), linelen);
+    // Where each input's pass 0 starts: the capture's start, or a few frames
+    // before where the decode seeks to.
+    let starts = stack::pass0_starts(&stacked, fs, pal, seek)?;
     // Pass 0, one per input running alongside the stacked decode: it locates
     // the lines and reads the VBI codes from the RF, and the timeline is laid
     // down as it goes, so it stops where the stacked decode stops.
@@ -756,6 +760,7 @@ fn read_tbc_source(
     let mut kept: std::collections::HashMap<String, Vec<Option<rfx::archive::SavedPass0>>> = Default::default();
     for (i, (path, &fmt)) in inputs.iter().zip(&fmts).enumerate() {
         let (live, path) = (Arc::clone(&live), path.clone());
+        let start = starts[i];
         let src = stack::StackInput::new(&path, fmt)?;
         let saved = match reader::rfx_split(&path) {
             (file, Some(track)) if !recompute_tbc => {
@@ -797,7 +802,7 @@ fn read_tbc_source(
             tracing::info!("read-time TBC pass 0: locating the lines of {path}");
             // A panic would leave the stacked decode waiting on this input.
             let sys = if pal { rfsync::System::pal() } else { rfsync::System::ntsc() };
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rfsync::locate(&src, fs, &sys, &live, i)));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rfsync::locate(&src, fs, &sys, &live, i, start)));
             live.finish(i, run.unwrap_or_else(|_| Err(anyhow::anyhow!("panicked"))));
         })?;
     }
@@ -1352,4 +1357,20 @@ mod tests {
         assert!(!short.ntscj);
         assert!(Args::try_parse_from(["ld-decode", "in.s16", "out", "-j", "4"]).is_err());
     }
+}
+
+/// Where a stacked decode starts reading (`stack::pass0_starts`): the frame
+/// `--seek` asks for, or the primary's sample where `-s` puts the decoder
+/// (`-s` counts frames, as the decoder's rough seek does). Nothing for a
+/// decode from the start.
+fn stack_seek(args: &Args, fs: f64) -> Option<stack::StackSeek> {
+    if let Some(frame) = args.seek {
+        return Some(stack::StackSeek::Frame(frame));
+    }
+    if args.start > 0 {
+        let fps = if args.pal { 25.0 } else { 30000.0 / 1001.0 };
+        let per_field = (fs / (fps * 2.0)) as u64 + 1;
+        return Some(stack::StackSeek::Sample(args.start * 2 * per_field));
+    }
+    None
 }

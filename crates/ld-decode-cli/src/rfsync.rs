@@ -531,7 +531,7 @@ impl Tracker {
     }
 
     /// Send every field whose lines are all placed.
-    fn flush(&mut self, live: &Live, input: usize) {
+    fn flush(&mut self, emit: &mut dyn FnMut(FieldRec)) {
         while self.fields.len() >= 2 {
             let (a, first) = self.fields[0];
             let next = self.fields[1].0;
@@ -568,7 +568,7 @@ impl Tracker {
                     self.last_code.as_ref().filter(|p| p.0).and_then(|p| p.1.clone())
                 };
                 self.last_code = Some((first, code.clone()));
-                live.push(input, FieldRec { first, code, lines });
+                emit(FieldRec { first, code, lines });
             }
             self.fields.remove(0);
             // Keep a few lines before the next field for interpolation.
@@ -749,7 +749,33 @@ fn philips(sm: &[f32], c0: usize, edge: f64, porch: f32, fs: f64, hz_ire: f64) -
 }
 
 /// Locate every line of `input` from its RF and feed the fields to `live`.
-pub fn locate(src: &StackInput, fs: f64, sys: &System, live: &Live, input: usize) -> Result<()> {
+pub fn locate(src: &StackInput, fs: f64, sys: &System, live: &Live, input: usize, start: u64) -> Result<()> {
+    locate_range(
+        &|at, out| src.read_at(at, out),
+        src.len(),
+        start,
+        fs,
+        sys,
+        &|| live.stopped(),
+        &mut |f| live.push(input, f),
+    )
+}
+
+/// Locate the lines of a capture of `len` samples read through `read`
+/// (`read(at, out)` fills `out` with the samples from `at`, zero outside the
+/// capture), from `start` rounded down to its chunk: a scan from there finds
+/// the fields a scan from the start finds, the first one aside (it lacks what
+/// came before it). `emit` takes each field as its lines are placed;
+/// `stopped` ends the scan early.
+pub fn locate_range(
+    read: &(dyn Fn(i64, &mut [f32]) -> Result<()> + Sync),
+    len: u64,
+    start: u64,
+    fs: f64,
+    sys: &System,
+    stopped: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(FieldRec),
+) -> Result<()> {
     let coarse = Fir::new(count_at_rate(COARSE_TAPS, fs, false), sys.coarse_band, 6.0, fs);
     let fine = Fir::new(count_at_rate(FINE_TAPS, fs, true), sys.fine_band, 7.0, fs);
     let thr = ((sys.sync_hz + sys.blank_hz) / 2.0) as f32;
@@ -763,16 +789,15 @@ pub fn locate(src: &StackInput, fs: f64, sys: &System, live: &Live, input: usize
         (count_at_rate(COARSE_STEP, fs, false), vec![0])
     };
     let reach = points.last().copied().unwrap_or(0);
-    let len = src.len();
     let mut tr = Tracker::new(fs, sys);
     let mut buf = vec![0.0f32; CHUNK + 2 * MARGIN];
-    let mut own0 = 0u64;
+    let mut own0 = start - start % CHUNK as u64;
     while own0 < len {
-        if live.stopped() {
+        if stopped() {
             bail!("stack: pass 0 no longer needed");
         }
         let b0 = own0 as i64 - MARGIN as i64;
-        src.read_at(b0, &mut buf)?;
+        read(b0, &mut buf)?;
         // Coarse frequency on a grid aligned to absolute multiples of the
         // step, so chunk boundaries do not move it.
         let h = coarse.half();
@@ -825,8 +850,137 @@ pub fn locate(src: &StackInput, fs: f64, sys: &System, live: &Live, input: usize
         for (&(p, _), &f) in jobs.iter().zip(&fines) {
             tr.pulse(p, f);
         }
-        tr.flush(live, input);
+        tr.flush(emit);
         own0 = own1;
     }
     Ok(())
+}
+
+/// `--seek` and `-s` on a stack (`find_frame`): the frames a probe scans, the
+/// probes before the search gives up, and how many frames before the target
+/// pass 0 starts (its first fields are found once it has locked).
+const SEEK_PROBE_FRAMES: f64 = 6.0;
+const SEEK_TRIES: usize = 8;
+pub const SEEK_LEAD_FRAMES: f64 = 4.0;
+
+/// A BCD number; None on a digit above 9 (the decoder's `decodeFrameNumber`).
+fn bcd(mut value: i64) -> Option<i64> {
+    let (mut out, mut scale) = (0, 1);
+    while value != 0 {
+        let digit = value & 0xF;
+        if digit > 9 {
+            return None;
+        }
+        out += digit * scale;
+        scale *= 10;
+        value >>= 4;
+    }
+    Some(out)
+}
+
+/// The frame number a field's frame code words give, as the decoder reads it
+/// for `--seek`: the CAV picture number, or a CLV time code's minutes, seconds
+/// and frame counted in frames (30 a second on NTSC, 25 on PAL). None for no
+/// number (a CLV code without its seconds, lead-in, lead-out, no code).
+pub fn frame_number(code: &[i64], pal: bool) -> Option<i64> {
+    let fps = if pal { 25 } else { 30 };
+    let (mut minutes, mut seconds, mut frame) = (None, None, 0);
+    for &word in code {
+        if (word & 0xF0DD00) == 0xF0DD00 {
+            if let (Some(a), Some(b)) = (bcd(word & 0xFF), bcd((word >> 16) & 0xF)) {
+                minutes = Some(a + b * 60);
+            }
+        } else if (word & 0xF00000) == 0xF00000 {
+            if let Some(v) = bcd(word & 0x7FFFF) {
+                return Some(v);
+            }
+        } else if (word & 0x80F000) == 0x80E000 {
+            let tens = ((word >> 16) & 0xF) - 0xA;
+            if tens < 0 {
+                continue;
+            }
+            if let (Some(a), Some(f)) = (bcd((word >> 8) & 0xF), bcd(word & 0xFF)) {
+                seconds = Some(a + 10 * tens);
+                frame = f;
+            }
+        }
+    }
+    Some((minutes? * 60 + seconds?) * fps + frame)
+}
+
+/// A frame's length at the capture's rate (samples).
+fn frame_len(fs: f64, pal: bool) -> f64 {
+    fs / if pal { 25.0 } else { 30000.0 / 1001.0 }
+}
+
+type Reader<'a> = &'a (dyn Fn(i64, &mut [f32]) -> Result<()> + Sync);
+
+/// The frames a short scan from `at` finds: the number and the position of the
+/// frame's first line, per field that carries a number.
+fn probe(read: Reader, fs: f64, pal: bool, length: u64, at: f64) -> Result<Vec<(i64, f64)>> {
+    let flen = frame_len(fs, pal);
+    let end = length.min((at + SEEK_PROBE_FRAMES * flen) as u64);
+    let sys = if pal { System::pal() } else { System::ntsc() };
+    let mut found = Vec::new();
+    locate_range(read, end, at as u64, fs, &sys, &|| false, &mut |rec| {
+        let Some(number) = rec.code.as_deref().and_then(|c| frame_number(c, pal)) else { return };
+        let Some(&first_line) = rec.lines.first() else { return };
+        // A second field starts half a frame into its frame.
+        found.push((number, first_line - if rec.first { 0.0 } else { flen / 2.0 }));
+    })?;
+    Ok(found)
+}
+
+/// The number of the first numbered frame a short scan from `at` finds.
+pub fn frame_at(read: Reader, fs: f64, pal: bool, length: u64, at: f64) -> Result<Option<i64>> {
+    Ok(probe(read, fs, pal, length, at.max(0.0))?.first().map(|f| f.0))
+}
+
+/// Where frame `target` starts in a capture (the position of its first field's
+/// first line), found as the decoder's `--seek` finds it: a short scan at a
+/// guess reads the frame numbers there, and the guess moves by the frames
+/// still to go, until a scan finds the frame. None when `SEEK_TRIES` scans do
+/// not (no frame numbers, or not on this capture).
+pub fn find_frame(read: Reader, fs: f64, pal: bool, length: u64, target: i64) -> Result<Option<f64>> {
+    let flen = frame_len(fs, pal);
+    let span = SEEK_PROBE_FRAMES * flen;
+    let mut guess = target as f64 * flen;
+    for _ in 0..SEEK_TRIES {
+        guess = guess.clamp(0.0, (length as f64 - span).max(0.0));
+        let found = probe(read, fs, pal, length, guess)?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        if let Some(&(_, pos)) = found.iter().find(|f| f.0 == target) {
+            return Ok(Some(pos));
+        }
+        // Aim a frame early, so the next scan has the target in its span.
+        let mut estimates: Vec<f64> = found.iter().map(|&(n, pos)| pos + (target - n) as f64 * flen).collect();
+        estimates.sort_by(f64::total_cmp);
+        let mid = estimates.len() / 2;
+        let median = if estimates.len() % 2 == 1 { estimates[mid] } else { 0.5 * (estimates[mid - 1] + estimates[mid]) };
+        guess = median - flen;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+
+    #[test]
+    fn a_cav_picture_number_is_read_in_bcd() {
+        assert_eq!(frame_number(&[0xF00123], false), Some(123));
+        assert_eq!(frame_number(&[0xF0012A], true), None);
+    }
+
+    #[test]
+    fn a_clv_time_code_counts_frames() {
+        // 13 minutes (0xF0DD13), 8 seconds and frame 28 (0x8AE828).
+        let code = [0x8AE828, 0xF0DD13];
+        assert_eq!(frame_number(&code, false), Some((13 * 60 + 8) * 30 + 28));
+        assert_eq!(frame_number(&code, true), Some((13 * 60 + 8) * 25 + 28));
+        // Without its minutes there is no number.
+        assert_eq!(frame_number(&[0x8AE828], false), None);
+    }
 }

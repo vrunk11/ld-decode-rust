@@ -1506,17 +1506,18 @@ impl VirtualSource {
         // 1/sigma^2 from each input's noise floor, measured where pass 0
         // first located it (the stream starts before the rest is known).
         let mut weight = Vec::new();
+        let mut floors = Vec::new();
         let firsts = live.first_lines()?;
         let mut inputs = inputs;
         if xtal {
             for (s, first) in inputs.iter_mut().zip(&firsts) {
-                s.xtal = CrystalLines::detect(&s.reader, first.unwrap_or(0.0) as i64, fs, &s.path, if pal { &PAL_LINE_EXCLUDE_HZ } else { &LINE_EXCLUDE_HZ }, if pal { 15625.0 } else { 15734.264 })?;
+                s.xtal = CrystalLines::detect(&s.reader, first.unwrap_or(0.0) as i64, fs, &s.path, if pal { &PAL_LINE_EXCLUDE_HZ } else { &LINE_EXCLUDE_HZ }, if pal { 15625.0 } else { 15734.264 }, pal)?;
             }
         }
-        for (s, first) in inputs.iter().zip(firsts) {
+        for (s, first) in inputs.iter().zip(&firsts) {
             let at = first.unwrap_or(0.0) as i64;
             let sig2 = noise_floor(&s.reader, at, fs)?;
-            tracing::info!("stack: {} noise floor {:.4e} (weight {:.4e})", s.path, sig2, 1.0 / sig2);
+            floors.push(sig2);
             weight.push(1.0 / sig2);
         }
         tracing::info!("stack: {} input(s), read-time TBC as pass 0 locates the lines", inputs.len());
@@ -1539,7 +1540,21 @@ impl VirtualSource {
         } else {
             (fs, AUDIO_CARRIERS_HZ, XTALK_KEEP_HZ)
         });
-        let inner = Inner { inputs, live: Arc::clone(&live), weight, afloor, lag: carrier_lag(fs), hi_lut, fir, exact, carrier, xtalk, leak };
+        let mut inner = Inner { inputs, live: Arc::clone(&live), weight, afloor, lag: carrier_lag(fs), hi_lut, fir, exact, carrier, xtalk, leak };
+        // Between the inputs, the ratio of their noises in the video band: the
+        // floor out of band reflects each capture's front end, not its picture.
+        let in_band = if inner.inputs.len() > 1 { band_noises(&inner, firsts[0].unwrap_or(0.0).max(0.0) as usize)? } else { vec![None; inner.inputs.len()] };
+        inner.weight = noise_weights(&floors, &in_band);
+        inner.afloor = inner.weight.iter().map(|w| AMP_FLOOR * (gain / w).sqrt()).collect();
+        for (i, s) in inner.inputs.iter().enumerate() {
+            tracing::info!(
+                "stack: {} noise floor {:.4e}, in the video band {} (weight {:.4e})",
+                s.path,
+                floors[i],
+                in_band[i].map_or("n/a".to_string(), |b| format!("{b:.4e}")),
+                inner.weight[i]
+            );
+        }
         let gpu = if opencl { Some(crate::opencl::StackGpu::new(&inner)?) } else { None };
         let engine = Engine { inner: Arc::new(inner), pool, gpu, rf_out };
         let ahead = Arc::new(Ahead { state: Mutex::new(AheadState::default()), cv: Condvar::new() });
@@ -1806,7 +1821,7 @@ impl CrystalLines {
     /// from `start` (a line has to be in every one, at the same frequency).
     /// A line with another one a line period's frequency (`line_hz`) away is
     /// the picture's (a still picture's RF is a comb of them) and is left.
-    fn detect(file: &RawFile, start: i64, fs: f64, path: &str, exclude: &[(f64, f64)], line_hz: f64) -> Result<Option<Self>> {
+    fn detect(file: &RawFile, start: i64, fs: f64, path: &str, exclude: &[(f64, f64)], line_hz: f64, pal: bool) -> Result<Option<Self>> {
         let n = XTAL_FFT;
         let fft = FftPlanner::new().plan_fft_forward(n);
         let win: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos()).collect();
@@ -1852,6 +1867,14 @@ impl CrystalLines {
             (k, if d < 0.0 { 0.5 * (l - r) / d } else { 0.0 })
         };
         let top = XTAL_TOP_HZ.min(0.49 * fs);
+        // A line with another one a line period's frequency away is the
+        // picture's (a still picture's RF is a comb of them).
+        let comb = |f: f64| {
+            [f - line_hz, f + line_hz].iter().any(|&g| {
+                let (k, _) = peak(&power, (g / bin).round() as usize, 2);
+                power[k] >= floor(k) * XTAL_KEEP
+            })
+        };
         // The EFM crystal and its multiples.
         let (mut f0, mut ks, mut best) = (EFM_XTAL_HZ / XTAL_DIV, Vec::new(), (0.0f64, 0u32));
         let (lo, hi) = ((EFM_XTAL_HZ * (1.0 - XTAL_SEARCH) / bin) as usize, (EFM_XTAL_HZ * (1.0 + XTAL_SEARCH) / bin) as usize);
@@ -1869,6 +1892,21 @@ impl CrystalLines {
                         }
                     }
                 }
+                // The LD-V4300D's satellites, a few times over the floor: kept
+                // where its master clock is found, unless a picture's comb
+                // explains them.
+                if ks.contains(&V4300D_MASTER) {
+                    for m in V4300D_SATELLITES {
+                        if ks.contains(&m) || f64::from(m) * f0 >= top {
+                            continue;
+                        }
+                        let (k, off) = peak(&power, (f64::from(m) * f0 / bin).round() as usize, 3);
+                        if power[k] / floor(k) >= XTAL_SATELLITE_KEEP && !comb((k as f64 + off) * bin) {
+                            ks.push(m);
+                        }
+                    }
+                    ks.sort_unstable();
+                }
             }
         }
         // Every other line that stands out in each stretch, at one frequency.
@@ -1879,12 +1917,6 @@ impl CrystalLines {
         };
         let near = |s: usize, b: usize| (b.saturating_sub(1)..=b + 1).any(|i| tall(s, i));
         let efm_line = |f: f64| ks.iter().any(|&m| (f64::from(m) * f0 - f).abs() < 3.0 * bin);
-        let comb = |f: f64| {
-            [f - line_hz, f + line_hz].iter().any(|&g| {
-                let (k, _) = peak(&power, (g / bin).round() as usize, 2);
-                power[k] >= floor(k) * XTAL_KEEP
-            })
-        };
         let mut others = Vec::new();
         for b in ((XTAL_LOW_HZ / bin) as usize)..((top / bin) as usize).min(power.len() - 2) {
             if !tall(0, b) || !(1..segs.len()).all(|s| near(s, b)) {
@@ -1897,6 +1929,8 @@ impl CrystalLines {
             }
             others.push(f);
         }
+        // Every line found is checked before it is kept.
+        let (ks, others, reference) = check_lines(file, fs, pal, line_hz, start, f0, ks, others, best.1, path)?;
         if !ks.is_empty() {
             tracing::info!(
                 "stack: {path}: EFM decoder crystal at {:.5} MHz, {} of its lines subtracted ({} MHz)",
@@ -1912,7 +1946,7 @@ impl CrystalLines {
                 others.iter().map(|f| format!("{:.4}", f / 1e6)).collect::<Vec<_>>().join(", ")
             );
         }
-        Ok((!ks.is_empty() || !others.is_empty()).then_some(Self { f0, ks, reference: best.1, others, fs, cache: Mutex::new(Vec::new()) }))
+        Ok((!ks.is_empty() || !others.is_empty()).then_some(Self { f0, ks, reference, others, fs, cache: Mutex::new(Vec::new()) }))
     }
 
     /// Super-block `k`, measured or from the cache.
@@ -2249,52 +2283,7 @@ fn compute_task(inner: &Inner, s0: u64, out: &mut [f32], v: Option<&mut [Complex
     let m = LOCK_MARGIN;
     let len = n + 2 * m;
     let plan = inner.plan(s0 as f64 - m as f64, len, false)?;
-    let [sinc, hi_re, hi_im] = &inner.fir;
-    let (sinc64, hi64) = (sinc_lut(), &inner.hi_lut);
-
-    // Each input read at its own positions: the full signal (sinc) and the
-    // analytic video band (the low band is their difference).
-    type Read = (Vec<f64>, Vec<Complex64>, Vec<bool>);
-    let reads: Vec<Read> = plan
-        .inputs
-        .par_iter()
-        .map(|span| {
-            let mut full = vec![0.0; len];
-            let mut hi = vec![Complex64::new(0.0, 0.0); len];
-            let mut cov = vec![false; len];
-            let Some(span) = span else { return (full, hi, cov) };
-            for j in 0..len {
-                let p = span.position(&plan, j);
-                if !p.is_finite() {
-                    continue;
-                }
-                let (k0, ph) = split_pos(p);
-                let k0 = k0 - span.start;
-                let xs = &span.raw[(k0 - (SINC_TAPS / 2 - 1) as i64) as usize..][..SINC_TAPS];
-                let xh = &span.raw[(k0 - (HI_TAPS / 2 - 1) as i64) as usize..][..HI_TAPS];
-                let row = ph * HI_TAPS..(ph + 1) * HI_TAPS;
-                if inner.exact {
-                    // Plain sequential f64 sums: the OpenCL kernel's order.
-                    let mut f = 0.0f64;
-                    for (h, &x) in sinc64[ph * SINC_TAPS..][..SINC_TAPS].iter().zip(xs) {
-                        f += h * f64::from(x);
-                    }
-                    let mut acc = Complex64::new(0.0, 0.0);
-                    for (h, &x) in hi64[row].iter().zip(xh) {
-                        acc.re += h.re * f64::from(x);
-                        acc.im += h.im * f64::from(x);
-                    }
-                    full[j] = f;
-                    hi[j] = acc;
-                } else {
-                    full[j] = f64::from(dot8(&sinc[ph * SINC_TAPS..][..SINC_TAPS], xs));
-                    hi[j] = Complex64::new(f64::from(dot8(&hi_re[row.clone()], xh)), f64::from(dot8(&hi_im[row], xh)));
-                }
-                cov[j] = true;
-            }
-            (full, hi, cov)
-        })
-        .collect();
+    let reads = read_inputs(inner, &plan, len);
     if !inner.carrier {
         combine_fixed(inner, &reads, m, out, v);
         return Ok(());
@@ -2602,6 +2591,485 @@ impl SampleSource for VirtualSource {
     fn is_seekable(&self) -> bool {
         true
     }
+}
+
+
+/// The check of the lines found, before any is subtracted. A short stretch
+/// (`XTAL_FFT`) cannot tell a clock from the disc's own steady signal: over a
+/// few fields the disc's speed hardly moves, so a line it carries looks as
+/// narrow there as a clock, and a still picture's lines are in every stretch.
+/// So every line found is looked at again, over stretches at least
+/// `XTAL_CHECK_FRAMES` frames long (the spindle's speed variations spread
+/// what the disc carries while a clock stays narrow), outside the bands the
+/// disc's continuous signals occupy (the EFM, the analog audio carriers), and
+/// not cut by the sync (a clock runs through the sync and the blanking
+/// unchanged; what the video makes is interrupted every line).
+const XTAL_CHECK_FRAMES: f64 = 8.0;
+/// The power a line's three central bins hold of the 129 around it.
+const XTAL_SHARP: f64 = 0.12;
+const SHARP_CORE: usize = 1;
+const SHARP_WIDE: usize = 64;
+/// How far a line may sit from where it was found (a crystal's drift).
+const XTAL_DRIFT: f64 = 20e-6;
+const XTAL_SENSITIVE_HZ: [(f64, f64); 3] = [(0.0, 2.0e6), (2.1e6, 2.5e6), (2.6e6, 3.0e6)];
+const PAL_XTAL_SENSITIVE_HZ: [(f64, f64); 1] = [(0.0, 2.0e6)];
+const XTAL_FOLD_BINS: usize = 16;
+const XTAL_FOLD_WINDOW_S: f64 = 1.6e-6;
+const XTAL_FOLD_BLOCK_S: f64 = 6.5e-3;
+const XTAL_CUT_SNR: f64 = 8.0;
+const XTAL_CUT_FLOOR: f64 = 0.3;
+/// The LD-V4300D's digital-audio master clock is the crystal's 96th multiple;
+/// its satellites, the sidebands of one modulated clock, are the 94th, 95th,
+/// 97th and 98th.
+const V4300D_MASTER: u32 = 96;
+const V4300D_SATELLITES: [u32; 4] = [94, 95, 97, 98];
+/// Where the master is found, the satellites are kept from this many times
+/// the floor, unless a still picture's comb explains them.
+const XTAL_SATELLITE_KEEP: f64 = 3.0;
+
+/// The highest bin within `w` bins of `b`, with its parabolic offset.
+fn peak_in(p: &[f64], b: usize, w: usize) -> (usize, f64) {
+    let k = (b.saturating_sub(w)..=(b + w).min(p.len() - 2)).max_by(|&i, &j| p[i].total_cmp(&p[j])).unwrap_or(b);
+    let (l, c, r) = (p[k.max(1) - 1], p[k], p[k + 1]);
+    if l <= 0.0 || c <= 0.0 || r <= 0.0 {
+        return (k, 0.0);
+    }
+    let (l, c, r) = (l.ln(), c.ln(), r.ln());
+    let d = l - 2.0 * c + r;
+    (k, if d < 0.0 { 0.5 * (l - r) / d } else { 0.0 })
+}
+
+/// The lines found that are the capture's clocks: returns the EFM multiples
+/// and the other lines kept, and the multiple the crystal's drift is followed
+/// on (the strongest kept; 0 without any).
+#[allow(clippy::too_many_arguments)]
+fn check_lines(file: &RawFile, fs: f64, pal: bool, line_hz: f64, start: i64, f0: f64, ks: Vec<u32>, others: Vec<f64>, reference: u32, path: &str) -> Result<(Vec<u32>, Vec<f64>, u32)> {
+    let freqs: Vec<f64> = ks.iter().map(|&m| f64::from(m) * f0).chain(others.iter().copied()).collect();
+    if freqs.is_empty() {
+        return Ok((ks, others, reference));
+    }
+    let lines_per_frame = if pal { 625.0 } else { 525.0 };
+    let avail = (file.len as i64 - start).max(2) as usize;
+    let mut n = 1usize << (XTAL_CHECK_FRAMES * lines_per_frame / line_hz * fs).log2().ceil() as u32;
+    if n > avail {
+        // A short capture: the stretches it holds, overlapping.
+        n = 1usize << (usize::BITS - 1 - avail.leading_zeros());
+    }
+    let room = avail - n;
+    let starts: Vec<i64> = (0..XTAL_SEGMENTS).map(|s| start + (room * s / (XTAL_SEGMENTS - 1).max(1)) as i64).collect();
+    let bin = fs / n as f64;
+    let nf = freqs.len();
+    let mut sharp = vec![true; nf];
+    let mut at_hz = vec![vec![0.0f64; nf]; starts.len()];
+    let mut power = vec![0.0f64; nf];
+    let r2c = realfft::RealFftPlanner::<f64>::new().plan_fft_forward(n);
+    for (si, &at) in starts.iter().enumerate() {
+        let mut raw = vec![0f32; n];
+        file.read_at(at, &mut raw)?;
+        let mean = raw.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+        let mut x: Vec<f64> = raw.iter().enumerate().map(|(i, &v)| (f64::from(v) - mean) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())).collect();
+        drop(raw);
+        let mut spec = r2c.make_output_vec();
+        r2c.process(&mut x, &mut spec).map_err(|e| anyhow::anyhow!("FFT of the check's stretch: {e}"))?;
+        drop(x);
+        let p: Vec<f64> = spec.iter().map(|c| c.norm_sqr()).collect();
+        drop(spec);
+        for (i, &f) in freqs.iter().enumerate() {
+            let k = (f / bin).round() as usize;
+            if k + 2 >= p.len() {
+                sharp[i] = false;
+                continue;
+            }
+            let (j, off) = peak_in(&p, k, ((XTAL_DRIFT * f / bin).ceil() as usize).max(2));
+            if j < SHARP_WIDE || j + SHARP_WIDE + 1 > p.len() {
+                sharp[i] = false;
+                continue;
+            }
+            let core: f64 = p[j - SHARP_CORE..=j + SHARP_CORE].iter().sum();
+            let wide: f64 = p[j - SHARP_WIDE..=j + SHARP_WIDE].iter().sum();
+            if core < XTAL_SHARP * wide {
+                sharp[i] = false;
+            }
+            at_hz[si][i] = (j as f64 + off) * bin;
+            power[i] += p[j];
+        }
+    }
+    // The satellites go with their master line, kept or left: they are the
+    // sidebands of one modulated clock, less narrow than the master, and the
+    // master subtracted without them raises the noise.
+    let satellites: Vec<usize> = ks.iter().enumerate().filter(|(_, m)| V4300D_SATELLITES.contains(m)).map(|(i, _)| i).collect();
+    let master = ks.iter().position(|&m| m == V4300D_MASTER);
+    if let Some(m) = master {
+        for &s in &satellites {
+            sharp[s] = sharp[m];
+        }
+    }
+    let bands: &[(f64, f64)] = if pal { &PAL_XTAL_SENSITIVE_HZ } else { &XTAL_SENSITIVE_HZ };
+    let sensitive: Vec<bool> = freqs.iter().map(|&f| bands.iter().any(|&(lo, hi)| f >= lo && f <= hi)).collect();
+    let alive: Vec<usize> = (0..nf).filter(|&i| sharp[i] && !sensitive[i]).collect();
+    let mut cut = vec![false; nf];
+    if !alive.is_empty() {
+        let hz: Vec<Vec<f64>> = at_hz.iter().map(|row| alive.iter().map(|&i| row[i]).collect()).collect();
+        for (&i, c) in alive.iter().zip(cut_by_the_sync(file, fs, pal, &starts, n, &hz)?) {
+            cut[i] = c;
+        }
+    }
+    if let Some(m) = master {
+        for &s in &satellites {
+            cut[s] = cut[m];
+        }
+    }
+    let keep: Vec<bool> = (0..nf).map(|i| sharp[i] && !sensitive[i] && !cut[i]).collect();
+    let kept_ks: Vec<u32> = ks.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, &m)| m).collect();
+    let kept_others: Vec<f64> = others.iter().enumerate().filter(|(i, _)| keep[ks.len() + i]).map(|(_, &f)| f).collect();
+    let reference = if kept_ks.contains(&reference) {
+        reference
+    } else {
+        let pw = |m: u32| power[ks.iter().position(|&k| k == m).unwrap()];
+        kept_ks.iter().copied().max_by(|&a, &b| pw(a).total_cmp(&pw(b))).unwrap_or(0)
+    };
+    tracing::info!(
+        "stack: {path}: clock lines: {nf} found, {} kept ({} not narrow over {:.2} s stretches, {} in the disc's sensitive bands, {} cut by the sync)",
+        keep.iter().filter(|&&k| k).count(),
+        sharp.iter().filter(|&&s| !s).count(),
+        n as f64 / fs,
+        (0..nf).filter(|&i| sharp[i] && sensitive[i]).count(),
+        cut.iter().filter(|&&c| c).count()
+    );
+    Ok((kept_ks, kept_others, reference))
+}
+
+/// Which lines are clearly cut by the sync: each line's amplitude, in phase
+/// with it, folded on the position in the line and accumulated over the lines
+/// located in the stretches (`XTAL_FOLD_BINS`). `at_hz[s][i]` is line `i`'s
+/// frequency in stretch `s`. Without a field of located lines, nothing is
+/// judged cut.
+fn cut_by_the_sync(file: &RawFile, fs: f64, pal: bool, starts: &[i64], n: usize, at_hz: &[Vec<f64>]) -> Result<Vec<bool>> {
+    let nb = XTAL_FOLD_BINS;
+    let w = ((XTAL_FOLD_WINDOW_S * fs).round() as usize).max(1);
+    let block = w.max(1usize << (XTAL_FOLD_BLOCK_S * fs).log2().round() as u32);
+    let nw = block / w;
+    let nf = at_hz[0].len();
+    let tau = 2.0 * std::f64::consts::PI;
+    let mut acc = vec![vec![Complex64::new(0.0, 0.0); nb]; nf];
+    let mut located = 0usize;
+    let sys = if pal { crate::rfsync::System::pal() } else { crate::rfsync::System::ntsc() };
+    for (si, &at) in starts.iter().enumerate() {
+        let freqs = &at_hz[si];
+        // exp(-2 pi i t f / fs) over a window, per line.
+        let kernel: Vec<Vec<Complex64>> = (0..w).map(|t| freqs.iter().map(|&f| Complex64::from_polar(1.0, -tau * (t as f64 * f / fs).fract())).collect()).collect();
+        let mut failed: Option<anyhow::Error> = None;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        crate::rfsync::locate_range(
+            &|a, out| file.read_at(at + a, out),
+            n as u64,
+            0,
+            fs,
+            &sys,
+            &|| stop.load(Ordering::Relaxed),
+            &mut |rec| {
+                let lines: Vec<f64> = rec.lines.iter().map(|&l| l + at as f64).collect();
+                if lines.len() < 2 || failed.is_some() {
+                    return;
+                }
+                located += lines.len();
+                let mut b0 = lines[0] as i64;
+                let last = lines[lines.len() - 1] as i64;
+                while b0 <= last - block as i64 {
+                    if b0 + (nw * w) as i64 > file.len as i64 {
+                        break;
+                    }
+                    let mut x = vec![0f32; nw * w];
+                    if let Err(e) = file.read_at(b0, &mut x) {
+                        failed = Some(e);
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    // Each window's amplitude at each line, its phase at the
+                    // capture's own time.
+                    let z: Vec<Vec<Complex64>> = (0..nw)
+                        .into_par_iter()
+                        .map(|j| {
+                            let xs = &x[j * w..(j + 1) * w];
+                            let n0 = (b0 + (j * w) as i64) as f64;
+                            (0..nf)
+                                .map(|i| {
+                                    let mut s = Complex64::new(0.0, 0.0);
+                                    for (t, &v) in xs.iter().enumerate() {
+                                        s += kernel[t][i] * f64::from(v);
+                                    }
+                                    s * Complex64::from_polar(1.0, -tau * (n0 * freqs[i] / fs).fract())
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let mut folded = vec![vec![Complex64::new(0.0, 0.0); nb]; nf];
+                    let mut count = vec![0.0f64; nb];
+                    let mut total = vec![Complex64::new(0.0, 0.0); nf];
+                    for (j, zj) in z.iter().enumerate() {
+                        let centre = (b0 + (j * w) as i64) as f64 + w as f64 / 2.0;
+                        let k = (lines.partition_point(|&l| l < centre) as isize - 1).clamp(0, lines.len() as isize - 2) as usize;
+                        let frac = (centre - lines[k]) / (lines[k + 1] - lines[k]);
+                        let q = ((frac * nb as f64) as i64).clamp(0, nb as i64 - 1) as usize;
+                        count[q] += 1.0;
+                        for i in 0..nf {
+                            folded[i][q] += zj[i];
+                            total[i] += zj[i];
+                        }
+                    }
+                    // The line's phase over this block: the clocks drift a few
+                    // Hz from one 10 ms to the next, so it is taken block by block.
+                    for i in 0..nf {
+                        let turn = total[i].conj() / total[i].norm().max(1e-30);
+                        for q in 0..nb {
+                            acc[i][q] += folded[i][q] * turn / count[q].max(1.0);
+                        }
+                    }
+                    b0 += block as i64;
+                }
+            },
+        )?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+    }
+    if located < (if pal { 625 } else { 525 }) / 2 {
+        return Ok(vec![false; nf]);
+    }
+    Ok(acc
+        .iter()
+        .map(|row| {
+            let noise = (row.iter().map(|c| c.im * c.im).sum::<f64>() / nb as f64).sqrt() + 1e-30;
+            let mean = row.iter().map(|c| c.re).sum::<f64>() / nb as f64;
+            let lowest = if mean > 0.0 { row.iter().map(|c| c.re).fold(f64::INFINITY, f64::min) / mean } else { 1.0 };
+            mean > XTAL_CUT_SNR * noise && lowest < XTAL_CUT_FLOOR
+        })
+        .collect())
+}
+
+
+/// What `read_inputs` returns per input: the full signal (sinc), the analytic
+/// video band (the low band is their difference) and where it is covered.
+type Read = (Vec<f64>, Vec<Complex64>, Vec<bool>);
+
+/// Each input of `plan` read at its own positions over `len` samples.
+fn read_inputs(inner: &Inner, plan: &Plan, len: usize) -> Vec<Read> {
+    let [sinc, hi_re, hi_im] = &inner.fir;
+    let (sinc64, hi64) = (sinc_lut(), &inner.hi_lut);
+    plan.inputs
+        .par_iter()
+        .map(|span| {
+            let mut full = vec![0.0; len];
+            let mut hi = vec![Complex64::new(0.0, 0.0); len];
+            let mut cov = vec![false; len];
+            let Some(span) = span else { return (full, hi, cov) };
+            for j in 0..len {
+                let p = span.position(plan, j);
+                if !p.is_finite() {
+                    continue;
+                }
+                let (k0, ph) = split_pos(p);
+                let k0 = k0 - span.start;
+                let xs = &span.raw[(k0 - (SINC_TAPS / 2 - 1) as i64) as usize..][..SINC_TAPS];
+                let xh = &span.raw[(k0 - (HI_TAPS / 2 - 1) as i64) as usize..][..HI_TAPS];
+                let row = ph * HI_TAPS..(ph + 1) * HI_TAPS;
+                if inner.exact {
+                    // Plain sequential f64 sums: the OpenCL kernel's order.
+                    let mut f = 0.0f64;
+                    for (h, &x) in sinc64[ph * SINC_TAPS..][..SINC_TAPS].iter().zip(xs) {
+                        f += h * f64::from(x);
+                    }
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for (h, &x) in hi64[row].iter().zip(xh) {
+                        acc.re += h.re * f64::from(x);
+                        acc.im += h.im * f64::from(x);
+                    }
+                    full[j] = f;
+                    hi[j] = acc;
+                } else {
+                    full[j] = f64::from(dot8(&sinc[ph * SINC_TAPS..][..SINC_TAPS], xs));
+                    hi[j] = Complex64::new(f64::from(dot8(&hi_re[row.clone()], xh)), f64::from(dot8(&hi_im[row], xh)));
+                }
+                cov[j] = true;
+            }
+            (full, hi, cov)
+        })
+        .collect()
+}
+
+/// The weights between the inputs come from each input's noise in the video
+/// band, measured where the picture adds nothing to it (`flat_noise`): the
+/// start of the stream (`NOISE_SPAN` samples), every input read on the common
+/// timeline, on the carrier windows where the frequency is flat (the
+/// `NOISE_FLAT` flattest: sync tips, porches, flat picture). The floor out of
+/// band reflects each capture's front end (its anti-alias filter), not the
+/// noise the picture is demodulated from: one capture weighed 0.39x another
+/// while its picture was the quieter. An input with fewer than
+/// `NOISE_MIN_WINDOWS` windows there keeps its floor out of band.
+const NOISE_SPAN: usize = 1 << 21;
+const NOISE_FLAT: f64 = 0.25;
+const NOISE_MIN_WINDOWS: usize = 256;
+/// The floor of a noise variance (signal units squared).
+const NOISE_VAR_FLOOR: f64 = 1e-12;
+
+/// The `q` quantile of `v` (linear between the order statistics).
+fn quantile(v: &mut [f64], q: f64) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let pos = q * (v.len() - 1) as f64;
+    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+    v[lo] + (v[hi] - v[lo]) * (pos - lo as f64)
+}
+
+/// Each input's noise in the video band, where the picture adds nothing to it:
+/// a variance in the band's own units, or None for an input with fewer than
+/// `NOISE_MIN_WINDOWS` windows. `reads` holds each input's analytic video band
+/// and coverage, all read on the same span of the common timeline (None where
+/// an input is not there). Per `CARRIER_WIN` window, the window's mean energy
+/// less its carrier power (at the lag `lag`) is its noise, plus whatever of
+/// the picture decorrelates over the lag; on a window where the carrier's
+/// frequency is flat, that is the noise. The windows are the `NOISE_FLAT`
+/// flattest (the spread of four sub-windows' mean frequency), every input on
+/// the same windows, so on the same picture; an input's windows are picked on
+/// another input's signal (the next one measured), so no input is measured
+/// where its own noise happens to be low.
+fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Option<f64>> {
+    let w = CARRIER_WIN;
+    struct Windows {
+        noise: Vec<f64>,
+        spread: Vec<f64>,
+        live: Vec<bool>,
+    }
+    let measure = |band: &[Complex64], covered: &[bool]| -> Option<Windows> {
+        if band.len() < lag + w {
+            return None;
+        }
+        let windows = (band.len() - lag) / w;
+        if windows < NOISE_MIN_WINDOWS || lag == 0 {
+            return None;
+        }
+        let (mut noise, mut spread, mut live) = (Vec::with_capacity(windows), Vec::with_capacity(windows), Vec::with_capacity(windows));
+        for k in 0..windows {
+            let r = k * w..(k + 1) * w;
+            let mut rl = Complex64::new(0.0, 0.0);
+            let mut e = 0.0;
+            for t in r.clone() {
+                let (x, y) = (band[lag + t], band[t]);
+                rl += x * y.conj();
+                e += x.norm_sqr();
+            }
+            let cp = carrier(rl, e, w as f64, QN_CARRIER).0;
+            noise.push(e / w as f64 - cp);
+            let sub = w / 4;
+            let means: Vec<f64> = (0..4)
+                .map(|s| r.clone().skip(s * sub).take(sub).map(|t| (band[lag + t] * band[lag + t - 1].conj()).arg()).sum::<f64>() / sub as f64)
+                .collect();
+            let mean = means.iter().sum::<f64>() / 4.0;
+            spread.push((means.iter().map(|m| (m - mean) * (m - mean)).sum::<f64>() / 4.0).sqrt());
+            live.push(r.clone().all(|t| covered[lag + t] && covered[t]) && e > 0.0);
+        }
+        Some(Windows { noise, spread, live })
+    };
+    let per: Vec<Option<Windows>> = reads.iter().map(|r| r.and_then(|(b, c)| measure(b, c))).collect();
+    let measured: Vec<usize> = (0..per.len()).filter(|&i| per[i].as_ref().is_some_and(|p| p.live.iter().filter(|&&l| l).count() >= NOISE_MIN_WINDOWS)).collect();
+    let mut out = vec![None; reads.len()];
+    for (k, &i) in measured.iter().enumerate() {
+        let picker = measured[(k + 1) % measured.len()];
+        let (a, p) = (per[i].as_ref().unwrap(), per[picker].as_ref().unwrap());
+        let both: Vec<usize> = (0..a.live.len().min(p.live.len())).filter(|&t| a.live[t] && p.live[t]).collect();
+        if both.len() < NOISE_MIN_WINDOWS {
+            continue;
+        }
+        let mut sp: Vec<f64> = both.iter().map(|&t| p.spread[t]).collect();
+        let cut = quantile(&mut sp, NOISE_FLAT);
+        let flat: Vec<f64> = both.iter().filter(|&&t| p.spread[t] <= cut).map(|&t| a.noise[t]).collect();
+        out[i] = Some(flat.iter().sum::<f64>() / flat.len() as f64);
+    }
+    out
+}
+
+/// Each input's noise in the video band (`flat_noise`), on the stream's first
+/// `NOISE_SPAN` samples, every input read on the common timeline as a chunk
+/// reads it (its clock lines cleaned).
+fn band_noises(inner: &Inner, s0: usize) -> Result<Vec<Option<f64>>> {
+    let known = inner.live.wait_cover((s0 + NOISE_SPAN) as f64)?;
+    let n = known.map_or(NOISE_SPAN, |l| (l as usize).saturating_sub(s0).min(NOISE_SPAN));
+    if n == 0 {
+        return Ok(vec![None; inner.inputs.len()]);
+    }
+    let plan = inner.plan(s0 as f64, n, false)?;
+    let reads = read_inputs(inner, &plan, n);
+    let views: Vec<Option<(&[Complex64], &[bool])>> = plan.inputs.iter().zip(&reads).map(|(span, r)| span.as_ref().map(|_| (&r.1[..], &r.2[..]))).collect();
+    Ok(flat_noise(&views, inner.lag))
+}
+
+/// The inputs' 1/sigma^2 weights: the primary's from its floor out of band
+/// (`floors[0]`), every other input's scaled from it by the ratio of their
+/// noises in the video band (`in_band`, `flat_noise`), so the weights keep the
+/// floor's scale. An input without an in-band measure (or with a degenerate
+/// one) keeps its floor out of band; without the primary's, every input does.
+fn noise_weights(floors: &[f64], in_band: &[Option<f64>]) -> Vec<f64> {
+    let reference = in_band.first().copied().flatten().filter(|&r| r > 0.0);
+    let Some(reference) = reference else {
+        return floors.iter().map(|&f| 1.0 / f.max(NOISE_VAR_FLOOR)).collect();
+    };
+    floors
+        .iter()
+        .zip(in_band)
+        .map(|(&f, b)| match b {
+            Some(b) if *b > 0.0 => 1.0 / (floors[0] * b / reference).max(NOISE_VAR_FLOOR),
+            _ => 1.0 / f.max(NOISE_VAR_FLOOR),
+        })
+        .collect()
+}
+
+
+/// Where a stacked decode starts reading, for the stack's pass 0 to start
+/// there too: the frame `--seek` asks for, or the primary's sample where `-s`
+/// puts the decoder.
+#[derive(Clone, Copy, Debug)]
+pub enum StackSeek {
+    Frame(i64),
+    Sample(u64),
+}
+
+/// Where each input's pass 0 starts. From the capture's start, the stream is
+/// there only once pass 0 has located every input up to where the decode
+/// reads, so a decode that seeks far in waited for it to scan everything
+/// before. With a frame (`--seek`), each input's scan starts
+/// `SEEK_LEAD_FRAMES` frames before it; with a sample (`-s`), the primary's
+/// starts that far before it, and the others' that far before the frame found
+/// there. An input where the frame is not found is scanned from its start.
+/// The stream keeps the primary's positions: before the primary's first
+/// located line it is the primary alone, which the decoder's seek may read.
+pub fn pass0_starts(inputs: &[StackInput], fs: f64, pal: bool, seek: Option<StackSeek>) -> Result<Vec<u64>> {
+    use crate::rfsync::{find_frame, frame_at, SEEK_LEAD_FRAMES};
+    let n = inputs.len();
+    let mut starts = vec![0u64; n];
+    let Some(seek) = seek else { return Ok(starts) };
+    let flen = fs / if pal { 25.0 } else { 30000.0 / 1001.0 };
+    let lead = SEEK_LEAD_FRAMES * flen;
+    let reader = |i: usize| move |a: i64, out: &mut [f32]| inputs[i].read_at(a, out);
+    let (target, todo) = match seek {
+        StackSeek::Frame(f) => (f, 0..n),
+        StackSeek::Sample(s) => {
+            starts[0] = (s as f64 - lead).max(0.0) as u64;
+            let Some(f) = frame_at(&reader(0), fs, pal, inputs[0].len(), s as f64)? else {
+                tracing::warn!("stack: no frame number at sample {s} of {}; the other captures are scanned from their start", inputs[0].path);
+                return Ok(starts);
+            };
+            (f, 1..n)
+        }
+    };
+    for i in todo {
+        match find_frame(&reader(i), fs, pal, inputs[i].len(), target)? {
+            Some(pos) => {
+                starts[i] = (pos - lead).max(0.0) as u64;
+                tracing::info!("stack: {}: frame {target} at sample {pos:.0}; pass 0 starts at {}", inputs[i].path, starts[i]);
+            }
+            None => tracing::warn!("stack: frame {target} not found in {}; scanned from its start", inputs[i].path),
+        }
+    }
+    Ok(starts)
 }
 
 #[cfg(test)]
