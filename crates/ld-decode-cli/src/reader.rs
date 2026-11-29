@@ -68,7 +68,8 @@ pub fn infer_format(path: &str) -> Result<SampleFormat> {
         "s8" => Ok(SampleFormat::S8Le),
         "lds" => Ok(SampleFormat::Lds),
         "r30" => Ok(SampleFormat::R30),
-        "ldf" => Ok(SampleFormat::Ldf),
+        // `.raw.oga` is ld-compress's Ogg FLAC; the reference opens it as it does an `.ldf`.
+        "ldf" | "oga" => Ok(SampleFormat::Ldf),
         "flac" => Ok(SampleFormat::Flac),
         "rfx" => Ok(SampleFormat::Rfx),
         other => bail!("cannot infer sample format from extension .{other}; use --format"),

@@ -133,13 +133,17 @@ impl FlacIndex {
         if s.frames.is_empty() {
             bail!("{path}: no FLAC frame found");
         }
-        if total == 0 {
-            // The length was not written: the last frame says how long it is.
-            let last = s.frames.len() - 1;
-            let v = s.decode(last)?;
-            s.total = (last * block + v.len()) as u64;
-        } else if (s.frames.len() as u64) != total.div_ceil(block as u64) {
-            bail!("{path}: {} frames for {total} samples of {block}: a damaged or cut file", s.frames.len());
+        // The length is what the frames hold, not what the header says: a file
+        // whose header could not be rewritten once encoded (written through a
+        // pipe) can give another (a 20-minute capture that says 16.8 s), and
+        // the decoder reads such a file to its end. The last frame says how
+        // long it is.
+        s.total = 0;
+        let last = s.frames.len() - 1;
+        let v = s.decode(last)?;
+        s.total = (last * block + v.len()) as u64;
+        if total != 0 && total != s.total {
+            tracing::warn!("{path}: its header says {total} samples but its frames hold {}: reading what the frames hold", s.total);
         }
         Ok(s)
     }
@@ -581,6 +585,21 @@ mod tests {
         check(&p, 50_001);
     }
 
+
+    #[test]
+    fn a_wrong_length_in_the_header_is_not_believed() {
+        let Some(p) = make(&["-c:a", "flac", "-frame_size", "4096", "-f", "flac"], "wrong.flac", 50_001) else {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        };
+        // STREAMINFO's length (36 bits) says 1000 samples: the file holds 50001.
+        let mut bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"fLaC").unwrap() + 8;
+        bytes[at + 13] = (bytes[at + 13] & 0xF0) | 0;
+        bytes[at + 14..at + 18].copy_from_slice(&1000u32.to_be_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        check(&p, 50_001);
+    }
     #[test]
     fn ogg_flac_is_read_by_index() {
         let Some(p) = make(&["-c:a", "flac", "-frame_size", "4096", "-f", "ogg"], "in.ogg.ldf", 50_001) else {
