@@ -1044,6 +1044,10 @@ pub(crate) struct Inner {
     /// (`fixed`): the fixed `1/sigma^2` weights and the plain phase lock
     /// (`combine_fixed`).
     pub(crate) carrier: bool,
+    /// The weights the combination takes: the noise weights, which the
+    /// adaptive mode multiplies by each input's carrier amplitude sample by
+    /// sample, or the fixed mode's (`fixed_weights`).
+    pub(crate) combine_weight: Vec<f64>,
     /// Audio crosstalk cancellation: the sample rate and the audio carriers.
     pub(crate) xtalk: Option<(f64, [f64; 2], (f64, f64))>,
     /// Chroma leak cancellation: the sample rate and the band.
@@ -1521,6 +1525,12 @@ impl VirtualSource {
             weight.push(1.0 / sig2);
         }
         tracing::info!("stack: {} input(s), read-time TBC as pass 0 locates the lines", inputs.len());
+        if inputs.len() > 1 {
+            // Nothing checks it: two masters of a title carry the same
+            // pictures but not the same FM, and their RF averaged doubles the
+            // edges.
+            tracing::warn!("stacking: every capture must be a read of the same glass master; captures of different masters stack after the decode, not here");
+        }
         let hi_lut = video_band_lut(fs, if pal { PAL_SPLIT_HZ } else { (SPLIT_LO_HZ, SPLIT_HI_HZ) });
         // The noise floor is a per-sample variance (white); through the video
         // band it is scaled by the filter's energy.
@@ -1540,18 +1550,35 @@ impl VirtualSource {
         } else {
             (fs, AUDIO_CARRIERS_HZ, XTALK_KEEP_HZ)
         });
-        let mut inner = Inner { inputs, live: Arc::clone(&live), weight, afloor, lag: carrier_lag(fs), hi_lut, fir, exact, carrier, xtalk, leak };
+        let mut inner = Inner { inputs, live: Arc::clone(&live), weight, combine_weight: Vec::new(), afloor, lag: carrier_lag(fs), hi_lut, fir, exact, carrier, xtalk, leak };
         // Between the inputs, the ratio of their noises in the video band: the
         // floor out of band reflects each capture's front end, not its picture.
-        let in_band = if inner.inputs.len() > 1 { band_noises(&inner, firsts[0].unwrap_or(0.0).max(0.0) as usize)? } else { vec![None; inner.inputs.len()] };
+        let levels = if inner.inputs.len() > 1 { band_levels(&inner, firsts[0].unwrap_or(0.0).max(0.0) as usize)? } else { vec![None; inner.inputs.len()] };
+        let in_band: Vec<Option<f64>> = levels.iter().map(|l| l.map(|l| l.0)).collect();
+        let carriers: Vec<Option<f64>> = levels.iter().map(|l| l.map(|l| l.1)).collect();
         inner.weight = noise_weights(&floors, &in_band);
         inner.afloor = inner.weight.iter().map(|w| AMP_FLOOR * (gain / w).sqrt()).collect();
+        // The fixed mode's weights: the noise weights times each input's
+        // carrier amplitude against the primary's.
+        let fixed = fixed_weights(&inner.weight, &carriers);
+        inner.combine_weight = if inner.carrier { inner.weight.clone() } else { fixed.clone() };
+        // Each input's share of the stack: its weight times its carrier
+        // amplitude (the adaptive weight times its amplitude), that is its
+        // carrier-to-noise ratio, against the others'. The weight alone is in
+        // the input's own units and says nothing of its quality.
+        let snr: Vec<Option<f64>> = fixed.iter().zip(&carriers).map(|(w, c)| c.filter(|&c| c > 0.0).map(|c| w * c.sqrt())).collect();
+        let known: f64 = snr.iter().flatten().sum();
         for (i, s) in inner.inputs.iter().enumerate() {
+            let share = match snr[i] {
+                Some(x) if known > 0.0 => format!("{:.1} %", 100.0 * x / known),
+                _ => "n/a".to_string(),
+            };
             tracing::info!(
-                "stack: {} noise floor {:.4e}, in the video band {} (weight {:.4e})",
+                "stack: {} noise floor {:.4e}, in the video band {}, carrier {} (weight {:.4e}, share of the stack {share})",
                 s.path,
                 floors[i],
                 in_band[i].map_or("n/a".to_string(), |b| format!("{b:.4e}")),
+                carriers[i].map_or("n/a".to_string(), |c| format!("{c:.4e}")),
                 inner.weight[i]
             );
         }
@@ -1875,6 +1902,40 @@ impl CrystalLines {
                 power[k] >= floor(k) * XTAL_KEEP
             })
         };
+        // The evidence for the multiples: as many stretches as the capture
+        // holds without overlap, up to `XTAL_EVIDENCE_SEGMENTS` (at least the
+        // detection's own), summed. The multiples sit at frequencies known to
+        // the hertz once the crystal is found, so the more stretches, the
+        // closer to its floor a line can stand and still be told from noise.
+        let count = (((total - start).max(0) as usize) / n).clamp(1, XTAL_EVIDENCE_SEGMENTS);
+        let (ev_power, ev_floor_sum): (Vec<f64>, Vec<f64>) = if count > XTAL_SEGMENTS {
+            let ev_room = (total - start - n as i64).max(0);
+            let parts: Vec<Vec<f64>> = (0..count)
+                .into_par_iter()
+                .map(|seg| -> Result<Vec<f64>> {
+                    let mut raw = vec![0f32; n];
+                    file.read_at(start + ev_room * seg as i64 / (count as i64 - 1), &mut raw)?;
+                    let mean = raw.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+                    let mut x: Vec<Complex64> = raw.iter().zip(&win).map(|(&v, w)| Complex64::new((f64::from(v) - mean) * w, 0.0)).collect();
+                    fft.process(&mut x);
+                    Ok(x[..n / 2].iter().map(|v| v.norm_sqr()).collect())
+                })
+                .collect::<Result<_>>()?;
+            let ev: Vec<f64> = (0..n / 2).map(|b| parts.iter().map(|s| s[b]).sum()).collect();
+            let fl = floor_of(&ev);
+            (ev, fl)
+        } else {
+            (power.clone(), floor_sum.clone())
+        };
+        let ev_floor = |b: usize| ev_floor_sum[(b / FLOOR_STEP).min(ev_floor_sum.len() - 1)];
+        let keep_at = XTAL_KEEP.min(evidence_keep(count));
+        let satellite_at = XTAL_SATELLITE_KEEP.min(keep_at);
+        let comb_ev = |f: f64| {
+            [f - line_hz, f + line_hz].iter().any(|&g| {
+                let (k, _) = peak(&ev_power, (g / bin).round() as usize, 2);
+                ev_power[k] >= ev_floor(k) * XTAL_KEEP
+            })
+        };
         // The EFM crystal and its multiples.
         let (mut f0, mut ks, mut best) = (EFM_XTAL_HZ / XTAL_DIV, Vec::new(), (0.0f64, 0u32));
         let (lo, hi) = ((EFM_XTAL_HZ * (1.0 - XTAL_SEARCH) / bin) as usize, (EFM_XTAL_HZ * (1.0 + XTAL_SEARCH) / bin) as usize);
@@ -1883,13 +1944,15 @@ impl CrystalLines {
             if power[k] >= floor(k) * XTAL_FIND {
                 f0 = (k as f64 + off) * bin / XTAL_DIV;
                 for m in 1..=(top / f0) as u32 {
-                    let (k, _) = peak(&power, (f64::from(m) * f0 / bin).round() as usize, 3);
-                    let ratio = power[k] / floor(k);
-                    if ratio >= XTAL_KEEP {
-                        ks.push(m);
-                        if ratio > best.0 {
-                            best = (ratio, m);
-                        }
+                    let (k, off) = peak(&ev_power, (f64::from(m) * f0 / bin).round() as usize, 3);
+                    let ratio = ev_power[k] / ev_floor(k);
+                    // Below `XTAL_KEEP`, not where a still picture's comb could put the line.
+                    if !(ratio >= keep_at) || (ratio < XTAL_KEEP && comb_ev((k as f64 + off) * bin)) {
+                        continue;
+                    }
+                    ks.push(m);
+                    if ratio > best.0 {
+                        best = (ratio, m);
                     }
                 }
                 // The LD-V4300D's satellites, a few times over the floor: kept
@@ -1900,8 +1963,8 @@ impl CrystalLines {
                         if ks.contains(&m) || f64::from(m) * f0 >= top {
                             continue;
                         }
-                        let (k, off) = peak(&power, (f64::from(m) * f0 / bin).round() as usize, 3);
-                        if power[k] / floor(k) >= XTAL_SATELLITE_KEEP && !comb((k as f64 + off) * bin) {
+                        let (k, off) = peak(&ev_power, (f64::from(m) * f0 / bin).round() as usize, 3);
+                        if ev_power[k] / ev_floor(k) >= satellite_at && !comb_ev((k as f64 + off) * bin) {
                             ks.push(m);
                         }
                     }
@@ -2003,7 +2066,7 @@ impl CrystalLines {
             f0 = self.f0 * (1.0 + df / fr);
         }
         let freqs: Vec<f64> = self.ks.iter().map(|&m| f64::from(m) * f0).chain(self.others.iter().copied()).collect();
-        let amps = freqs.par_iter().map(|&f| (0..nb).map(|b| at(f, b * block)).collect()).collect();
+        let amps = freqs.par_iter().map(|&f| settle_line(&(0..nb).map(|b| at(f, b * block)).collect::<Vec<_>>())).collect();
         CrystalBlock { f0, amps }
     }
 
@@ -2470,10 +2533,10 @@ fn combine_fixed(inner: &Inner, reads: &[(Vec<f64>, Vec<Complex64>, Vec<bool>)],
     let mut vacc = vec![Complex64::new(0.0, 0.0); if v.is_some() { n } else { 0 }];
     for j in m..m + n {
         if cov0[j] {
-            acc[j - m] += full0[j] * inner.weight[0];
-            wsum[j - m] += inner.weight[0];
+            acc[j - m] += full0[j] * inner.combine_weight[0];
+            wsum[j - m] += inner.combine_weight[0];
             if !vacc.is_empty() {
-                vacc[j - m] += Complex64::new(hi0[j].re * inner.weight[0], hi0[j].im * inner.weight[0]);
+                vacc[j - m] += Complex64::new(hi0[j].re * inner.combine_weight[0], hi0[j].im * inner.combine_weight[0]);
             }
         }
     }
@@ -2497,10 +2560,10 @@ fn combine_fixed(inner: &Inner, reads: &[(Vec<f64>, Vec<Complex64>, Vec<bool>)],
                 let a = (r.re * r.re + r.im * r.im).sqrt();
                 let rot = if a > 0.0 { Complex64::new(r.re / a, r.im / a) } else { Complex64::new(1.0, 0.0) };
                 let d = Complex64::new(rot.re - 1.0, rot.im);
-                acc[j - m] += (full[j] + (hi[j].re * d.re - hi[j].im * d.im)) * inner.weight[i];
-                wsum[j - m] += inner.weight[i];
+                acc[j - m] += (full[j] + (hi[j].re * d.re - hi[j].im * d.im)) * inner.combine_weight[i];
+                wsum[j - m] += inner.combine_weight[i];
                 if !vacc.is_empty() {
-                    vacc[j - m] += rotated(hi[j], rot) * inner.weight[i];
+                    vacc[j - m] += rotated(hi[j], rot) * inner.combine_weight[i];
                 }
             }
             continue;
@@ -2521,10 +2584,10 @@ fn combine_fixed(inner: &Inner, reads: &[(Vec<f64>, Vec<Complex64>, Vec<bool>)],
             let r = cs[(j + half).min(len)] - cs[j.saturating_sub(half)];
             let a = r.norm();
             let rot = if a > 0.0 { r / a } else { Complex64::new(1.0, 0.0) };
-            acc[j - m] += (full[j] + (hi[j] * (rot - 1.0)).re) * inner.weight[i];
-            wsum[j - m] += inner.weight[i];
+            acc[j - m] += (full[j] + (hi[j] * (rot - 1.0)).re) * inner.combine_weight[i];
+            wsum[j - m] += inner.combine_weight[i];
             if !vacc.is_empty() {
-                vacc[j - m] += rotated(hi[j], rot) * inner.weight[i];
+                vacc[j - m] += rotated(hi[j], rot) * inner.combine_weight[i];
             }
         }
     }
@@ -2593,6 +2656,81 @@ impl SampleSource for VirtualSource {
     }
 }
 
+
+/// The crystal's multiples sit at frequencies known to the hertz once the
+/// crystal is found, so the evidence for each is gathered over as many
+/// stretches of the capture as it holds, up to this many, and the more there
+/// are, the closer to its floor a line can stand and still be told from the
+/// noise: a multiple is kept from the power over its floor that noise alone
+/// reaches at one candidate in about 1600 (some 160 multiples are looked at
+/// per capture), over the stretches summed (`XTAL_EVIDENCE_KEEP`). Never above
+/// `XTAL_KEEP` (the satellites never above `XTAL_SATELLITE_KEEP`), and below
+/// it not where a still picture's comb could put the line. A weak line kept
+/// costs little: its amplitude is settled and scaled by how sure it is
+/// (`settle_line`). The other lines, at frequencies not known beforehand, are
+/// still sought over `XTAL_SEGMENTS` stretches.
+const XTAL_EVIDENCE_SEGMENTS: usize = 32;
+const XTAL_EVIDENCE_KEEP: [(usize, f64); 6] = [(1, 14.1), (2, 7.1), (4, 4.6), (8, 3.0), (16, 2.3), (32, 1.9)];
+
+/// The power over the floor a multiple is kept from, with `count` independent
+/// stretches summed.
+fn evidence_keep(count: usize) -> f64 {
+    XTAL_EVIDENCE_KEEP.iter().rev().find(|&&(k, _)| count >= k).map_or(XTAL_EVIDENCE_KEEP[0].1, |&(_, v)| v)
+}
+
+/// The block windows a line's phasor is averaged over (`settle_line`).
+const XTAL_WINDOWS: [usize; 6] = [2, 4, 8, 16, 32, 64];
+
+/// One line's block phasors over a super-block, settled. Over one
+/// `XTAL_BLOCK` a weak line's measured phasor is mostly the noise around it:
+/// subtracted as it is, it takes out less line than it puts in noise. A clock
+/// is steady, so its phasor is averaged over neighbouring blocks of the
+/// super-block, over as many as `XTAL_WINDOWS` allows: the window that
+/// predicts each block best from the others (leave-one-out) is taken, so a
+/// line that moves keeps a short one. What is left of the noise in that
+/// average (the blocks' scatter, half the mean squared step from one block to
+/// the next, over the window's length) then scales it down, a Wiener gain: a
+/// sure line is taken out whole, a doubtful one in part.
+fn settle_line(a: &[Complex64]) -> Vec<Complex64> {
+    let nb = a.len();
+    if nb < 2 {
+        return a.to_vec();
+    }
+    let mut csum = Vec::with_capacity(nb + 1);
+    let mut run = Complex64::new(0.0, 0.0);
+    csum.push(run);
+    for &x in a {
+        run += x;
+        csum.push(run);
+    }
+    let mut best: Option<(f64, usize, Vec<Complex64>)> = None;
+    for &w in XTAL_WINDOWS.iter().take_while(|&&w| w <= nb) {
+        let mut err = 0.0;
+        let mean: Vec<Complex64> = (0..nb)
+            .map(|i| {
+                let lo = (i as i64 - (w / 2) as i64).clamp(0, (nb - w) as i64) as usize;
+                let total = csum[lo + w] - csum[lo];
+                err += (a[i] - (total - a[i]) / (w - 1) as f64).norm_sqr();
+                total / w as f64
+            })
+            .collect();
+        let err = err / nb as f64;
+        if best.as_ref().is_none_or(|b| err < b.0) {
+            best = Some((err, w, mean));
+        }
+    }
+    let Some((_, w, mean)) = best else { return a.to_vec() };
+    // The noise of one block: half the mean squared step between neighbours
+    // (a line's drift adds to it, so the gain errs low).
+    let noise = 0.5 * a.windows(2).map(|p| (p[1] - p[0]).norm_sqr()).sum::<f64>() / (nb - 1) as f64;
+    mean.iter()
+        .map(|&m| {
+            let power = m.norm_sqr();
+            let gain = if power > 0.0 { (1.0 - (noise / w as f64) / power).max(0.0) } else { 0.0 };
+            m * gain
+        })
+        .collect()
+}
 
 /// The check of the lines found, before any is subtracted. A short stretch
 /// (`XTAL_FFT`) cannot tell a clock from the disc's own steady signal: over a
@@ -2932,10 +3070,11 @@ fn quantile(v: &mut [f64], q: f64) -> f64 {
 /// the same windows, so on the same picture; an input's windows are picked on
 /// another input's signal (the next one measured), so no input is measured
 /// where its own noise happens to be low.
-fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Option<f64>> {
+fn flat_levels(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Option<(f64, f64)>> {
     let w = CARRIER_WIN;
     struct Windows {
         noise: Vec<f64>,
+        power: Vec<f64>,
         spread: Vec<f64>,
         live: Vec<bool>,
     }
@@ -2947,7 +3086,7 @@ fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Opti
         if windows < NOISE_MIN_WINDOWS || lag == 0 {
             return None;
         }
-        let (mut noise, mut spread, mut live) = (Vec::with_capacity(windows), Vec::with_capacity(windows), Vec::with_capacity(windows));
+        let (mut noise, mut power, mut spread, mut live) = (Vec::with_capacity(windows), Vec::with_capacity(windows), Vec::with_capacity(windows), Vec::with_capacity(windows));
         for k in 0..windows {
             let r = k * w..(k + 1) * w;
             let mut rl = Complex64::new(0.0, 0.0);
@@ -2959,6 +3098,7 @@ fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Opti
             }
             let cp = carrier(rl, e, w as f64, QN_CARRIER).0;
             noise.push(e / w as f64 - cp);
+            power.push(cp);
             let sub = w / 4;
             let means: Vec<f64> = (0..4)
                 .map(|s| r.clone().skip(s * sub).take(sub).map(|t| (band[lag + t] * band[lag + t - 1].conj()).arg()).sum::<f64>() / sub as f64)
@@ -2967,7 +3107,7 @@ fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Opti
             spread.push((means.iter().map(|m| (m - mean) * (m - mean)).sum::<f64>() / 4.0).sqrt());
             live.push(r.clone().all(|t| covered[lag + t] && covered[t]) && e > 0.0);
         }
-        Some(Windows { noise, spread, live })
+        Some(Windows { noise, power, spread, live })
     };
     let per: Vec<Option<Windows>> = reads.iter().map(|r| r.and_then(|(b, c)| measure(b, c))).collect();
     let measured: Vec<usize> = (0..per.len()).filter(|&i| per[i].as_ref().is_some_and(|p| p.live.iter().filter(|&&l| l).count() >= NOISE_MIN_WINDOWS)).collect();
@@ -2981,16 +3121,17 @@ fn flat_noise(reads: &[Option<(&[Complex64], &[bool])>], lag: usize) -> Vec<Opti
         }
         let mut sp: Vec<f64> = both.iter().map(|&t| p.spread[t]).collect();
         let cut = quantile(&mut sp, NOISE_FLAT);
-        let flat: Vec<f64> = both.iter().filter(|&&t| p.spread[t] <= cut).map(|&t| a.noise[t]).collect();
-        out[i] = Some(flat.iter().sum::<f64>() / flat.len() as f64);
+        let flat = both.iter().filter(|&&t| p.spread[t] <= cut).count();
+        let mean = |v: &dyn Fn(usize) -> f64| both.iter().filter(|&&t| p.spread[t] <= cut).map(|&t| v(t)).sum::<f64>() / flat as f64;
+        out[i] = Some((mean(&|t| a.noise[t]), mean(&|t| a.power[t])));
     }
     out
 }
 
-/// Each input's noise in the video band (`flat_noise`), on the stream's first
+/// Each input's noise and carrier power in the video band (`flat_levels`), on the stream's first
 /// `NOISE_SPAN` samples, every input read on the common timeline as a chunk
 /// reads it (its clock lines cleaned).
-fn band_noises(inner: &Inner, s0: usize) -> Result<Vec<Option<f64>>> {
+fn band_levels(inner: &Inner, s0: usize) -> Result<Vec<Option<(f64, f64)>>> {
     let known = inner.live.wait_cover((s0 + NOISE_SPAN) as f64)?;
     let n = known.map_or(NOISE_SPAN, |l| (l as usize).saturating_sub(s0).min(NOISE_SPAN));
     if n == 0 {
@@ -2999,7 +3140,30 @@ fn band_noises(inner: &Inner, s0: usize) -> Result<Vec<Option<f64>>> {
     let plan = inner.plan(s0 as f64, n, false)?;
     let reads = read_inputs(inner, &plan, n);
     let views: Vec<Option<(&[Complex64], &[bool])>> = plan.inputs.iter().zip(&reads).map(|(span, r)| span.as_ref().map(|_| (&r.1[..], &r.2[..]))).collect();
-    Ok(flat_noise(&views, inner.lag))
+    Ok(flat_levels(&views, inner.lag))
+}
+
+/// The `--stack-weight fixed` weight of each input: its 1/sigma^2 weight times
+/// its carrier amplitude against the primary's (`carriers`: carrier powers in
+/// each input's own units, `flat_levels`). The noise weight is in each input's
+/// own units, so it falls with the square of the input's gain while the
+/// input's samples grow with it: a weight of 1/sigma^2 alone gave a capture
+/// read twice as loud half the share it should have. The adaptive mode
+/// multiplies the noise weight by the carrier amplitude sample by sample, so it
+/// does not depend on an input's gain; this is the same weight, the amplitude
+/// taken once. An input without a carrier measure (or the primary without one:
+/// every input) keeps its noise weight.
+fn fixed_weights(weight: &[f64], carriers: &[Option<f64>]) -> Vec<f64> {
+    let reference = carriers.first().copied().flatten().filter(|&r| r > 0.0);
+    let Some(reference) = reference else { return weight.to_vec() };
+    weight
+        .iter()
+        .zip(carriers)
+        .map(|(&w, c)| match c {
+            Some(c) if *c > 0.0 => w * (c / reference).sqrt(),
+            _ => w,
+        })
+        .collect()
 }
 
 /// The inputs' 1/sigma^2 weights: the primary's from its floor out of band

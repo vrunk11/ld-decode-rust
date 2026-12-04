@@ -392,8 +392,8 @@ impl StackGpu {
         let sinc: Vec<f64> = sinc_lut().to_vec();
         let hil: Vec<f64> = inner.hi_lut.iter().flat_map(|c| [c.re, c.im]).collect();
         // Single precision: weights scaled to 1 at most (exact: as they are).
-        let wmax = if f64 { 1.0 } else { inner.weight.iter().copied().fold(0.0, f64::max) };
-        let weight: Vec<f64> = inner.weight.iter().map(|&w| w / wmax).collect();
+        let wmax = if f64 { 1.0 } else { inner.combine_weight.iter().copied().fold(0.0, f64::max) };
+        let weight: Vec<f64> = inner.combine_weight.iter().map(|&w| w / wmax).collect();
         let state = State {
             vout: gpu.buffer(8)?,
             sinc: constant(&sinc)?,
