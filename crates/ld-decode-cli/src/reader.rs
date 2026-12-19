@@ -971,6 +971,37 @@ struct FfmpegSource {
     pos: u64,
     /// Repositioning semantics for file-backed input.
     seek: FfmpegSeek,
+    /// What the child wrote on stderr (its last 4 KiB), for a decode that ends early.
+    errs: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+/// Drain the child's stderr on a thread, keeping its last 4 KiB: a pipe nobody
+/// reads would stall ffmpeg, and its messages are the only trace of why a
+/// decode of a long capture stopped early.
+fn watch_stderr(child: &mut std::process::Child) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let errs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut pipe) = child.stderr.take() {
+        let errs = errs.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = std::io::Read::read(&mut pipe, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut s) = errs.lock() {
+                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if s.len() > 4096 {
+                        let mut cut = s.len() - 4096;
+                        while !s.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        s.drain(..cut);
+                    }
+                }
+            }
+        });
+    }
+    errs
 }
 
 impl FfmpegSource {
@@ -1019,9 +1050,10 @@ impl FfmpegSource {
             .arg("1")
             .arg("pipe:1")
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().context("spawning ffmpeg for .flac decode")?;
         demote_child_priority(&child);
+        let errs = watch_stderr(&mut child);
         let stdout = child.stdout.take().context("ffmpeg stdout")?;
         Ok(Self {
             path: path.to_string(),
@@ -1034,6 +1066,7 @@ impl FfmpegSource {
             from_stdin: false,
             pos: 0,
             seek,
+            errs,
         })
     }
 
@@ -1056,9 +1089,10 @@ impl FfmpegSource {
             .arg("pipe:1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().context("spawning ffmpeg for stdin decode")?;
         demote_child_priority(&child);
+        let errs = watch_stderr(&mut child);
         let mut sink = child.stdin.take().context("ffmpeg stdin")?;
         std::thread::spawn(move || {
             if sink.write_all(&head).is_err() {
@@ -1081,6 +1115,7 @@ impl FfmpegSource {
             pos: 0,
             // Unused: stdin seeks take the forward-only branch.
             seek: FfmpegSeek::RestartDiscard,
+            errs,
         })
     }
 
@@ -1105,7 +1140,17 @@ impl FfmpegSource {
             ld_decode::teeprintln!("FFMPEG PIPE refill got={got}");
         }
         if got == 0 {
-            let _ = self.child.wait();
+            // The end of the pipe is the end of the capture only if ffmpeg
+            // finished cleanly; one that failed part-way (a bad page, a
+            // limit of its own) ends the decode here just the same, so say so.
+            if let Ok(status) = self.child.wait() {
+                if !status.success() {
+                    // Let the stderr thread take what is left in the pipe.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let said = self.errs.lock().map(|s| s.trim().to_string()).unwrap_or_default();
+                    tracing::warn!("{}: ffmpeg stopped after sample {} ({status}); the capture may be longer than what was read. ffmpeg said: {said}", self.path, self.pos);
+                }
+            }
             return Ok(false);
         }
         self.out_bytes.truncate(got);

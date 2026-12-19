@@ -1090,6 +1090,7 @@ fn decode_all(
         if decoder.lead_out() {
             // Python's main.py stops right after the lead-out frame's second
             // field is written (`ldd.leadOut`), decoding nothing further.
+            tracing::info!("Stopping at the lead-out: two lead-out codes in the frame just written (field {fields_written}, sample {consumed}); the capture goes on from there but Python stops here too.");
             break;
         }
         if std::env::var_os("LD_PROG").is_some() && fields_written % 100 == 0 {

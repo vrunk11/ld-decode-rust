@@ -236,7 +236,22 @@ impl FlacWindow {
         let known = match format {
             crate::reader::SampleFormat::Lds => size.map(|n| n / 5 * 4),
             crate::reader::SampleFormat::R30 => size.map(|n| n / 4 * 3),
-            _ => streaminfo_total(path),
+            _ => {
+                let header = streaminfo_total(path);
+                // An Ogg stream says its length in the last page (64 bits);
+                // the STREAMINFO has 36 bits, so it is wrong from 68.7 G
+                // samples on (25 minutes at 40 MHz) and a decode that
+                // believes it ends there.
+                match (ogg_total(path), header) {
+                    (Some(g), h) => {
+                        if h.is_some_and(|h| h != 0 && h != g) {
+                            tracing::warn!("{path}: its FLAC header says {} samples but its Ogg pages hold {g}: reading what the pages hold", h.unwrap_or(0));
+                        }
+                        Some(g)
+                    }
+                    (None, h) => h,
+                }
+            }
         };
         let total = match known {
             Some(t) if t > 0 => t,
@@ -312,6 +327,26 @@ impl FlacWindow {
         }
         Ok(())
     }
+}
+
+/// The samples an Ogg-FLAC file holds: the granule position of its last page
+/// (None for a file that is not Ogg, or whose last page has none).
+fn ogg_total(path: &str) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut head = [0u8; 4];
+    crate::stack::read_at(&file, &mut head, 0).ok()?;
+    if &head != b"OggS" {
+        return None;
+    }
+    let from = size.saturating_sub(1 << 20);
+    let mut tail = vec![0u8; (size - from) as usize];
+    let n = crate::stack::read_at(&file, &mut tail, from).ok()?;
+    let tail = &tail[..n];
+    // The last page whose header holds up: the capture marker, version 0.
+    let at = (0..tail.len().saturating_sub(27)).rev().find(|&i| &tail[i..i + 4] == b"OggS" && tail[i + 4] == 0)?;
+    let granule = i64::from_le_bytes(tail[at + 6..at + 14].try_into().ok()?);
+    (granule > 0).then_some(granule as u64)
 }
 
 /// The length in the STREAMINFO of a FLAC (bare or in Ogg), 0 when not written.
@@ -674,5 +709,31 @@ mod packed_tests {
                 assert_eq!(v, want, "sample {p}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ogg_total_tests {
+    use super::*;
+
+    /// The granule of the last page is the sample count the sequential source delivers.
+    #[test]
+    fn the_last_ogg_page_gives_the_length() {
+        let path = "../../../ld-decode/testdata/ve-snw-cut.ldf";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let total = ogg_total(path).expect("an Ogg page with a granule");
+        let mut src = crate::reader::open_input(path, crate::reader::SampleFormat::Ldf).unwrap().source;
+        let mut buf = vec![0f32; 1 << 20];
+        let mut n = 0u64;
+        loop {
+            let got = src.read(&mut buf).unwrap();
+            n += got as u64;
+            if got < buf.len() {
+                break;
+            }
+        }
+        assert_eq!(total, n);
     }
 }
