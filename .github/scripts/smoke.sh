@@ -81,7 +81,13 @@ grep -q "no FLAC capture found" "$WORK/junk.err"
 
 # `-` streams the picture to stdout: the bytes must match the file writer's
 # exactly, no sidecar files may appear, and the console log must move to stderr.
-"$BIN" -t 4 -l 4 --tbc resample "$WORK/zeros.s16" - > "$WORK/pipe.tbc" 2> "$WORK/pipe.err"
+status=0
+"$BIN" -t 4 -l 4 --tbc resample "$WORK/zeros.s16" - > "$WORK/pipe.tbc" 2> "$WORK/pipe.err" || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "The stdout decode exited with status $status; its log:" >&2
+  cat "$WORK/pipe.err" >&2
+  exit "$status"
+fi
 cmp "$WORK/out.tbc" "$WORK/pipe.tbc"
 if compgen -G "$WORK/-.*" > /dev/null; then
   echo "Pipe mode created sidecar files:" >&2

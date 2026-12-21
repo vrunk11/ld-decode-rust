@@ -145,6 +145,11 @@ impl FlacIndex {
         if total != 0 && total != s.total {
             tracing::warn!("{path}: its header says {total} samples but its frames hold {}: reading what the frames hold", s.total);
         }
+        if let Some(g) = ogg_total(path) {
+            if g != s.total {
+                tracing::warn!("{path}: its last Ogg page says {g} samples but the frames found hold {}", s.total);
+            }
+        }
         Ok(s)
     }
 
@@ -409,6 +414,9 @@ fn stream_header(after_marker: &[u8]) -> Result<Vec<u8>> {
     Ok(header)
 }
 
+/// Bytes after the last page of an Ogg stream that are put down to padding.
+const OGG_TRAILING: u64 = 64 * 1024;
+
 type Scan = (Vec<u8>, Vec<Piece>, HashMap<usize, Vec<Piece>>);
 
 /// A bare FLAC stream at `offset`: the metadata blocks, then the frames, found
@@ -510,6 +518,11 @@ fn scan_ogg(file: &File, path: &str, offset: u64) -> Result<Scan> {
             Err(e) => return Err(e.into()),
         }
         if &h[..4] != b"OggS" {
+            // A page that is not one in the middle of the file ends the index
+            // there, and the capture would be read as only that long.
+            if file_len - at > OGG_TRAILING {
+                bail!("the Ogg stream is damaged at byte {at} of {file_len}");
+            }
             break;
         }
         let ser = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
@@ -549,6 +562,8 @@ fn scan_ogg(file: &File, path: &str, offset: u64) -> Result<Scan> {
                             if cur.len() > 1 {
                                 more.insert(k, cur[1..].to_vec());
                             }
+                        } else if !frames.is_empty() {
+                            bail!("the Ogg stream holds a packet that is not a FLAC frame after frame {} (byte {at})", frames.len());
                         }
                     }
                     packet += 1;
