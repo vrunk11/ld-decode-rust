@@ -217,6 +217,8 @@ impl FlacIndex {
 pub struct FlacWindow {
     state: Mutex<WindowState>,
     total: u64,
+    path: String,
+    format: crate::reader::SampleFormat,
 }
 
 struct WindowState {
@@ -254,7 +256,16 @@ impl FlacWindow {
                         }
                         Some(g)
                     }
-                    (None, h) => h,
+                    // A bare FLAC's last frame says where it ends.
+                    (None, h) => match bare_total(path) {
+                        Some(t) => {
+                            if h.is_some_and(|h| h != 0 && h != t) {
+                                tracing::warn!("{path}: its FLAC header says {} samples but its last frame ends at {t}: reading up to there", h.unwrap_or(0));
+                            }
+                            Some(t)
+                        }
+                        None => h,
+                    },
                 }
             }
         };
@@ -276,7 +287,7 @@ impl FlacWindow {
                 n
             }
         };
-        Ok(Self { state: Mutex::new(WindowState { src, next: 0, chunks: HashMap::new(), order: Default::default() }), total })
+        Ok(Self { state: Mutex::new(WindowState { src, next: 0, chunks: HashMap::new(), order: Default::default() }), total, path: path.to_string(), format })
     }
 
     pub fn len(&self) -> u64 {
@@ -290,8 +301,21 @@ impl FlacWindow {
         }
         let first = c * WINDOW_CHUNK;
         if st.next != first {
-            st.src.seek_samples(first)?;
-            st.next = first;
+            // Read up to there rather than seek: a bare FLAC's own seek
+            // lands where the reference's would, not on the sample asked for.
+            if first < st.next {
+                st.src = crate::reader::open_input(&self.path, self.format)?.source;
+                st.next = 0;
+            }
+            let mut skip = vec![0f32; 1 << 20];
+            while st.next < first {
+                let want = (first - st.next).min(skip.len() as u64) as usize;
+                let got = st.src.read(&mut skip[..want])?;
+                if got == 0 {
+                    break;
+                }
+                st.next += got as u64;
+            }
         }
         let want = WINDOW_CHUNK.min(self.total.saturating_sub(first)) as usize;
         let mut buf = vec![0f32; want];
@@ -352,6 +376,53 @@ fn ogg_total(path: &str) -> Option<u64> {
     let at = (0..tail.len().saturating_sub(27)).rev().find(|&i| &tail[i..i + 4] == b"OggS" && tail[i + 4] == 0)?;
     let granule = i64::from_le_bytes(tail[at + 6..at + 14].try_into().ok()?);
     (granule > 0).then_some(granule as u64)
+}
+
+/// CRC-16 of a FLAC frame (polynomial 0x8005).
+fn crc16(bytes: &[u8]) -> u16 {
+    let mut c = 0u16;
+    for &b in bytes {
+        c ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            c = if c & 0x8000 != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
+        }
+    }
+    c
+}
+
+/// The samples of a bare FLAC, from its last frame: the one whose header holds
+/// up and whose CRC-16 closes the file (None when no frame does).
+fn bare_total(path: &str) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut head = [0u8; 42];
+    read_exact_at(&file, &mut head, 0).ok()?;
+    if &head[..4] != b"fLaC" {
+        return None;
+    }
+    let block = u64::from(u16::from_be_bytes([head[8], head[9]]));
+    // A frame of 65536 samples of 16 bits is the largest there is.
+    let from = size.saturating_sub(1 << 18);
+    let mut tail = vec![0u8; (size - from) as usize];
+    read_exact_at(&file, &mut tail, from).ok()?;
+    let closing = u16::from_be_bytes([tail[tail.len() - 2], tail[tail.len() - 1]]);
+    (0..tail.len().saturating_sub(16)).rev().find_map(|i| {
+        let b = &tail[i..];
+        let (num, variable) = frame_header(b)?;
+        if crc16(&b[..b.len() - 2]) != closing {
+            return None;
+        }
+        // The block size sits in the header, after the frame's number.
+        let at = 4 + (b[4].leading_ones() as usize).max(1);
+        let samples = match b[2] >> 4 {
+            1 => 192,
+            n @ 2..=5 => 576 << (n - 2),
+            6 => u64::from(b[at]) + 1,
+            7 => u64::from(u16::from_be_bytes([b[at], b[at + 1]])) + 1,
+            n => 256 << (n - 8),
+        };
+        Some(if variable { num + samples } else { num * block + samples })
+    })
 }
 
 /// The length in the STREAMINFO of a FLAC (bare or in Ogg), 0 when not written.
@@ -452,6 +523,8 @@ fn scan_flac(path: &str, offset: u64) -> Result<Scan> {
     let mut base = at; // file offset of buf[0]
     let mut chunk = vec![0u8; 8 << 20];
     let mut done = false;
+    // The first frame's channel and sample size byte, which every frame repeats.
+    let mut shape = 0u8;
     r.seek(SeekFrom::Start(at))?;
     let mut i = 0usize; // next byte of buf to look at
     while !done {
@@ -472,10 +545,17 @@ fn scan_flac(path: &str, offset: u64) -> Result<Scan> {
                     i += p;
                     let tail = &buf[i..];
                     if let Some((num, variable)) = frame_header(tail) {
-                        if variable {
-                            bail!("the FLAC stream has a variable block size, which --tbc read does not read by index");
+                        // The first frame says how the stream is blocked.
+                        // Later, compressed data passes for a header now and
+                        // then (a sync code and a CRC of 8 bits), a few times
+                        // in a long capture: only the next number counts.
+                        if starts.is_empty() {
+                            if variable {
+                                bail!("the FLAC stream has a variable block size, which --tbc read does not read by index");
+                            }
+                            shape = tail[3];
                         }
-                        if num == starts.len() as u64 {
+                        if !variable && tail[3] == shape && num == starts.len() as u64 {
                             starts.push(base + i as u64);
                         }
                     }
@@ -684,6 +764,19 @@ mod window_tests {
     #[test]
     fn bare_flac_is_read_in_chunks() {
         let Some(p) = make(&["-c:a", "flac", "-frame_size", "4096", "-f", "flac"], "wbare.flac", 50_001) else { return };
+        check(&p, SampleFormat::Flac, 50_001);
+    }
+
+    /// A header total cut to fewer bits (here: 1000) does not end a bare FLAC.
+    #[test]
+    fn a_short_header_total_does_not_end_the_chunks() {
+        let Some(p) = make(&["-c:a", "flac", "-frame_size", "4096", "-f", "flac"], "wshort.flac", 50_001) else { return };
+        let mut bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"fLaC").unwrap() + 8;
+        bytes[at + 13] &= 0xF0;
+        bytes[at + 14..at + 18].copy_from_slice(&1000u32.to_be_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(bare_total(p.to_str().unwrap()), Some(50_001));
         check(&p, SampleFormat::Flac, 50_001);
     }
 
