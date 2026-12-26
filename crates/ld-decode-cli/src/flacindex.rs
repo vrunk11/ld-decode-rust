@@ -27,9 +27,9 @@ pub struct FlacIndex {
     block: usize,
     total: u64,
     rate_hz: u32,
-    frames: Vec<Piece>,
+    frames: Arc<Vec<Piece>>,
     /// The pieces after the first, of the frames that have more.
-    more: HashMap<usize, Vec<Piece>>,
+    more: Arc<HashMap<usize, Vec<Piece>>>,
     cache: Mutex<HashMap<usize, Arc<Vec<i32>>>>,
 }
 
@@ -99,9 +99,41 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
     Ok(())
 }
 
+/// The files already scanned, by path, size and time of last change: `--tbc
+/// read` opens each input twice (pass 0 and the RF), and a scan reads it all.
+static SCANNED: Mutex<Vec<(ScanKey, FlacIndex)>> = Mutex::new(Vec::new());
+
+type ScanKey = (String, u64, Option<std::time::SystemTime>);
+
 impl FlacIndex {
-    /// Open `path`, whose container (`ogg` or bare FLAC) starts at `offset`.
+    /// Open `path`, scanning it for its frames unless that is already done.
     pub fn open(path: &str) -> Result<Self> {
+        let meta = std::fs::metadata(path).with_context(|| format!("opening {path}"))?;
+        let key = (path.to_string(), meta.len(), meta.modified().ok());
+        // Held while scanning, so that one file is not scanned twice at once.
+        let mut scanned = SCANNED.lock().map_err(|_| anyhow::anyhow!("index poisoned"))?;
+        if let Some((_, i)) = scanned.iter().find(|(k, _)| *k == key) {
+            return i.another();
+        }
+        let index = Self::scan(path)?;
+        scanned.push((key, index.another()?));
+        Ok(index)
+    }
+
+    /// A second reader of the same frames, with its own decoded ones.
+    fn another(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            header: self.header.clone(),
+            frames: Arc::clone(&self.frames),
+            more: Arc::clone(&self.more),
+            cache: Default::default(),
+            ..*self
+        })
+    }
+
+    /// Scan `path`, whose container (`ogg` or bare FLAC) starts at `offset`.
+    fn scan(path: &str) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {path}"))?;
         let mut head = vec![0u8; 64 * 1024];
         let n = crate::stack::read_at(&file, &mut head, 0)?;
@@ -115,6 +147,7 @@ impl FlacIndex {
             (None, Some(f)) => (false, f),
             (None, None) => bail!("{path}: no FLAC stream found"),
         };
+        tracing::info!("{path}: indexing its FLAC frames (the whole file is read once)");
         let (header, frames, more) = if is_ogg { scan_ogg(&file, path, offset as u64)? } else { scan_flac(path, offset as u64)? };
         // STREAMINFO: block sizes, then the rate, channels, bits and length.
         let d = header.get(8..42).filter(|d| d.len() == 34).context("the FLAC stream header is damaged")?;
@@ -129,7 +162,7 @@ impl FlacIndex {
         }
         let block = usize::from(min);
         let total = (u64::from(d[13] & 15) << 32) | u64::from(u32::from_be_bytes([d[14], d[15], d[16], d[17]]));
-        let mut s = Self { file, header, block, total, rate_hz, frames, more, cache: Default::default() };
+        let mut s = Self { file, header, block, total, rate_hz, frames: Arc::new(frames), more: Arc::new(more), cache: Default::default() };
         if s.frames.is_empty() {
             bail!("{path}: no FLAC frame found");
         }
@@ -219,6 +252,9 @@ pub struct FlacWindow {
     total: u64,
     path: String,
     format: crate::reader::SampleFormat,
+    /// Positions are reached by reading up to them: a bare FLAC's own seek
+    /// lands where the reference's would, not on the sample asked for.
+    read_up_to: bool,
 }
 
 struct WindowState {
@@ -269,6 +305,9 @@ impl FlacWindow {
                 }
             }
         };
+        let mut magic = [0u8; 4];
+        let ogg = File::open(path).is_ok_and(|f| read_exact_at(&f, &mut magic, 0).is_ok() && &magic == b"OggS");
+        let read_up_to = matches!(format, crate::reader::SampleFormat::Flac | crate::reader::SampleFormat::Ldf) && !ogg;
         let total = match known {
             Some(t) if t > 0 => t,
             _ => {
@@ -287,7 +326,7 @@ impl FlacWindow {
                 n
             }
         };
-        Ok(Self { state: Mutex::new(WindowState { src, next: 0, chunks: HashMap::new(), order: Default::default() }), total, path: path.to_string(), format })
+        Ok(Self { state: Mutex::new(WindowState { src, next: 0, chunks: HashMap::new(), order: Default::default() }), total, path: path.to_string(), format, read_up_to })
     }
 
     pub fn len(&self) -> u64 {
@@ -300,9 +339,9 @@ impl FlacWindow {
             return Ok(Arc::clone(v));
         }
         let first = c * WINDOW_CHUNK;
-        if st.next != first {
-            // Read up to there rather than seek: a bare FLAC's own seek
-            // lands where the reference's would, not on the sample asked for.
+        if st.next != first && !self.read_up_to {
+            st.src.seek_samples(first)?;
+        } else if st.next != first {
             if first < st.next {
                 st.src = crate::reader::open_input(&self.path, self.format)?.source;
                 st.next = 0;
